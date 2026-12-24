@@ -29,6 +29,9 @@ jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # Holds the Telegram secrets and opens only for `main`, which a ruleset closes to
+    # the deploy key. So a stolen key cannot read them with a workflow of its own.
+    environment: telegram
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
