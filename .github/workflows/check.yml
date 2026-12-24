@@ -1,0 +1,79 @@
+# Sends a Telegram message when the heartbeat stops, and one when it starts again.
+#
+# The sender force-pushes one commit to the branch `beat`; the file `heartbeat`
+# in it holds a Unix timestamp. The sender pushes only while it is healthy, so an
+# old timestamp is a fault. An open issue with the label `down` is the state: it
+# prevents a new message in each run.
+#
+# GitHub starts scheduled runs late or skips them, so detection can be slow.
+name: check
+on:
+  schedule:
+    # Not on minute 0, when GitHub has the most load.
+    - cron: "2-59/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      max_age:
+        description: Maximum age in seconds (0 simulates a fault)
+        default: "900"
+
+permissions:
+  contents: read
+  issues: write
+  actions: write
+
+concurrency:
+  group: check
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      MAX_AGE: ${{ inputs.max_age || '900' }}
+    steps:
+      - name: Compare the timestamp with the clock
+        run: |
+          set -euo pipefail
+
+          # The Telegram message goes first: if it fails, the run fails, the
+          # state does not change, and the next run tries again.
+          send() {
+            curl -sS --fail-with-body --retry 3 --max-time 20 -o /dev/null \
+              "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+              --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+              --data-urlencode "text=$1"
+          }
+
+          # A GitHub API error is not a missing heartbeat: the run fails, and
+          # GitHub sends its own email.
+          for try in 1 2 3; do
+            beat=$(gh api -H 'Accept: application/vnd.github.raw' \
+              "repos/$GH_REPO/contents/heartbeat?ref=beat") && break
+            [ "$try" -lt 3 ] || exit 1
+            sleep 10
+          done
+          [[ "$beat" =~ ^[0-9]+$ ]] || { echo "Bad timestamp: $beat"; exit 1; }
+
+          age=$(( $(date +%s) - beat ))
+          issue=$(gh issue list --label down --state open --limit 1 --json number --jq '.[0].number // empty')
+          echo "age=${age}s max=${MAX_AGE}s open_issue=${issue:-none}"
+
+          if [ "$age" -gt "$MAX_AGE" ] && [ -z "$issue" ]; then
+            send "🔴 No heartbeat for $((age / 60)) minutes. Monitoring, or the full cluster, is down."
+            gh issue create --title "No heartbeat" --label down \
+              --body "Last heartbeat: $(date -u -d "@$beat" '+%F %T') UTC"
+          elif [ "$age" -le "$MAX_AGE" ] && [ -n "$issue" ]; then
+            send "🟢 The heartbeat is back."
+            gh issue close "$issue" --comment "The heartbeat is back."
+          fi
+
+      # GitHub disables schedules in a public repo after 60 days with no
+      # activity. To enable the workflow again starts that period again.
+      - name: Keep the schedule enabled
+        if: github.event_name == 'schedule'
+        run: gh workflow enable check.yml
