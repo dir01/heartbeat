@@ -9,8 +9,8 @@
 name: check
 on:
   schedule:
-    # Not on minute 0, when GitHub has the most load.
-    - cron: "2-59/5 * * * *"
+    # Not on minute 0 or 30, when GitHub has the most load.
+    - cron: "7,37 * * * *"
   workflow_dispatch:
     inputs:
       max_age:
